@@ -33,7 +33,7 @@ for f in site/index.html site/ecosysteme.html site/chaine.html \
          site/app.js site/assets/style.css site/assets/scene.js \
          site/assets/i18n.js site/assets/i18n-en.js site/assets/i18n-es.js \
          site/assets/i18n-pt.js site/assets/i18n-ar.js site/assets/i18n-zh.js \
-         site/robots.txt site/sitemap.xml site/version.json \
+         site/robots.txt site/sitemap.xml site/version.json site/llms.txt \
          explorer/index.html explorer/app.js \
          whitepaper/index.html whitepaper/app.js \
          whitepaper/en/index.html; do
@@ -61,7 +61,7 @@ fi
 # ---------------------------------------------------------------------------
 COMMUN=(-avz --delete --rsync-path="$RSYNC_PATH"
         --exclude '.well-known/' --exclude 'og-image.jpg'
-        --exclude 'favicon-32.png' --exclude 'apple-touch-icon.png'
+        --exclude 'favicon-32.png' --exclude 'apple-touch-icon.png' --exclude 'favicon.ico'
         # Les outils de construction n'ont rien a faire en ligne : ils
         # revelent la structure du chantier sans rien apporter au visiteur.
         # i18n-fr.json est la reference de coque.py, pas une ressource du
@@ -89,10 +89,15 @@ rsync "${COMMUN[@]}" "$BASE/explorer/"   "$SERVER:/var/www/coinbosa/explorer/"
 rsync "${COMMUN[@]}" "$BASE/whitepaper/" "$SERVER:/var/www/coinbosa/whitepaper/"
 
 # Favicons — générés depuis le LOGO OFFICIEL (assets/coinbosa-logo.jpg), jamais un dessin.
-# Régénération si besoin :
+# Régénération si besoin (favicon.ico : 16, 32 et 48 px, par Pillow) :
+#   python3 -c "from PIL import Image; i=Image.open('assets/coinbosa-logo.jpg').convert('RGBA'); c=min(i.size); w,h=i.size; i.crop(((w-c)//2,(h-c)//2,(w-c)//2+c,(h-c)//2+c)).save('deploy/static/favicon.ico', sizes=[(16,16),(32,32),(48,48)])"
 #   sips -s format png -z 32 32   assets/coinbosa-logo.jpg --out deploy/static/favicon-32.png
 #   sips -s format png -z 180 180 assets/coinbosa-logo.jpg --out deploy/static/apple-touch-icon.png
 for d in site explorer whitepaper; do
+  # favicon.ico : les navigateurs et les robots le demandent a la racine sans
+  # qu'aucune page ne le declare. Absent, il rendait 404 (25 fois en six
+  # semaines dans les journaux, dont Googlebot). Genere depuis le logo officiel.
+  rsync -avz --rsync-path="$RSYNC_PATH" "$BASE/deploy/static/favicon.ico"          "$SERVER:/var/www/coinbosa/$d/favicon.ico"
   rsync -avz --rsync-path="$RSYNC_PATH" "$BASE/deploy/static/favicon-32.png"       "$SERVER:/var/www/coinbosa/$d/favicon-32.png"
   rsync -avz --rsync-path="$RSYNC_PATH" "$BASE/deploy/static/apple-touch-icon.png" "$SERVER:/var/www/coinbosa/$d/apple-touch-icon.png"
 done
@@ -102,7 +107,7 @@ rsync -avz --rsync-path="$RSYNC_PATH" "$BASE/assets/coinbosa-logo.jpg" "$SERVER:
 
 # security.txt (RFC 9116) — il déclare le canal de signalement de faille. Il doit être
 # servi à l'emplacement normalisé /.well-known/, sinon personne ne le trouve.
-ssh "$SERVER" "${SUDO} install -d -o caddy -g caddy /var/www/coinbosa/site/.well-known /var/www/coinbosa/explorer/.well-known"
+ssh "$SERVER" "${SUDO} install -d -o root -g root /var/www/coinbosa/site/.well-known /var/www/coinbosa/explorer/.well-known"
 rsync -avz --rsync-path="$RSYNC_PATH" "$BASE/deploy/static/security.txt" "$SERVER:/var/www/coinbosa/site/.well-known/security.txt"
 rsync -avz --rsync-path="$RSYNC_PATH" "$BASE/deploy/static/security.txt" "$SERVER:/var/www/coinbosa/explorer/.well-known/security.txt"
 
@@ -118,7 +123,7 @@ echo "==> Versions de langue"
 python3 "$BASE/site/generer-langues.py" || { echo "ARRÊT — génération des langues en échec" >&2; exit 1; }
 for lg in en es pt zh ar; do
   [ -d "$BASE/site/_langues/$lg" ] || { echo "ARRÊT — site/_langues/$lg absent" >&2; exit 1; }
-  ssh "$SERVER" "${SUDO} install -d -o caddy -g caddy /var/www/coinbosa/site/$lg"
+  ssh "$SERVER" "${SUDO} install -d -o root -g root /var/www/coinbosa/site/$lg"
   rsync -avz --delete --rsync-path="$RSYNC_PATH" \
     "$BASE/site/_langues/$lg/" "$SERVER:/var/www/coinbosa/site/$lg/"
   # Chaque langue reçoit les mêmes favicons que la racine.
@@ -126,8 +131,12 @@ for lg in en es pt zh ar; do
   rsync -avz --rsync-path="$RSYNC_PATH" "$BASE/deploy/static/apple-touch-icon.png" "$SERVER:/var/www/coinbosa/site/$lg/apple-touch-icon.png"
 done
 
+# Le site appartient à root et Caddy ne fait que le LIRE (droits « autres » : r-x / r--).
+# Avant le 15/12/2026 il appartenait à caddy : un Caddy compromis pouvait réécrire les
+# pages et les chiffres d'offre lus par les agrégateurs (site/api/), que coinbosa-offre
+# réécrit en root toutes les 10 min. Ne pas revenir à caddy:caddy.
 echo "==> Droits + rechargement de Caddy"
-ssh "$SERVER" "${SUDO} chown -R caddy:caddy /var/www/coinbosa && ${SUDO} chmod -R u=rwX,go=rX /var/www/coinbosa && ${SUDO} systemctl reload caddy"
+ssh "$SERVER" "${SUDO} chown -R root:root /var/www/coinbosa && ${SUDO} chmod -R u=rwX,go=rX /var/www/coinbosa && ${SUDO} systemctl reload caddy"
 
 echo "==> Publié."
 echo "    Site       : https://coinbosa.com"

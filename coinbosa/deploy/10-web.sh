@@ -38,9 +38,10 @@ else
 fi
 
 echo "==> Arborescence web"
-install -d -o caddy -g caddy /var/www/coinbosa/site
-install -d -o caddy -g caddy /var/www/coinbosa/explorer
-install -d -o caddy -g caddy /var/www/coinbosa/whitepaper
+# Le site appartient à root : Caddy le LIT seulement (voir publish-static.sh).
+install -d -o root -g root -m 0755 /var/www/coinbosa/site
+install -d -o root -g root -m 0755 /var/www/coinbosa/explorer
+install -d -o root -g root -m 0755 /var/www/coinbosa/whitepaper
 
 # Journal d'accès : indispensable pour la forensique ET comme source de la prison
 # fail2ban HTTP (21-fail2ban-web.sh). Sans journal, aucun bannissement possible.
@@ -51,7 +52,7 @@ for d in site explorer whitepaper; do
   if [ ! -f "/var/www/coinbosa/$d/index.html" ]; then
     printf '<!doctype html><meta charset=utf-8><title>Coinbosa</title><p>Coinbosa — déploiement en cours.</p>\n' \
       > "/var/www/coinbosa/$d/index.html"
-    chown caddy:caddy "/var/www/coinbosa/$d/index.html"
+    chmod 0644 "/var/www/coinbosa/$d/index.html"
   fi
 done
 
@@ -68,6 +69,19 @@ cat > /etc/caddy/Caddyfile <<EOF
             idle        2m
         }
     }
+}
+
+# --- HTTP vers HTTPS en 301 ---
+# La redirection automatique de Caddy repond en 308. Google la traite comme une
+# 301, mais des outils d'audit et des robots plus anciens ne suivent pas le 308 :
+# ils s'arretent sur une reponse vide et annoncent « titre absent, description
+# absente ». Le 301 est compris partout. Les defis ACME HTTP-01 restent servis :
+# Caddy les traite avant les routes du site, et TLS-ALPN-01 passe par le 443.
+http://$SITE_DOMAIN, http://www.$SITE_DOMAIN {
+    redir https://$SITE_DOMAIN{uri} permanent
+}
+http://$EXPLORER_DOMAIN {
+    redir https://$EXPLORER_DOMAIN{uri} permanent
 }
 
 # --- www redirige vers l'apex ---
@@ -100,11 +114,90 @@ $SITE_DOMAIN {
     @page       path / *.html
     @volatil    path /version.json /sitemap.xml /robots.txt
 
+    # --- Une seule adresse par page, et les anciennes adresses ne meurent pas ---
+    # Chaque 404 ci-dessous a ete relevee dans les journaux (six semaines), dont
+    # /security arrive depuis un resultat Google. Un lien externe vers une page
+    # disparue perd sa valeur ; une 301 la transmet. On ne redirige QUE vers un
+    # contenu equivalent : /login ou /blog n'ont pas d'equivalent et restent en
+    # 404 — les envoyer a l'accueil serait une « fausse 404 » que Google penalise.
+    @index path_regexp index ^(.*/)index\.html$
+    redir @index {re.index.1} permanent
+    redir /whitepaper    /whitepaper/    permanent
+    redir /whitepaper/en /whitepaper/en/ permanent
+    @livreblanc path /white-paper /white-paper/ /livre-blanc /livre-blanc/
+    redir @livreblanc /whitepaper/ permanent
+    @securite path /security /security/ /security.txt /bug-bounty /bug-bounty/
+    redir @securite /.well-known/security.txt permanent
+    @apropos path /about /about/
+    redir @apropos /a-propos.html permanent
+    @contact path /contact /contact/
+    redir @contact /#rejoindre permanent
+    @fr path /fr /fr/
+    redir @fr / permanent
+    @sansext path_regexp sansext ^(/(?:en|es|pt|zh|ar))?/(ecosysteme|chaine|developpeurs|a-propos)/?$
+    redir @sansext {re.sansext.1}/{re.sansext.2}.html permanent
+
+    # Les dictionnaires de langue sont charges par i18n.js SANS empreinte : ils
+    # repartaient du serveur a chaque visite. Une heure de cache, puis une
+    # revalidation (ETag) : apres une publication, la nouvelle traduction arrive
+    # au plus tard une heure apres.
+    @dico path_regexp dico ^/assets/i18n-[a-z]{2}\.js$
+
     # Sonde de vivacité : savoir de l'extérieur que le serveur web répond, sans
     # dépendre du rendu d'une page ni d'un accès à la machine.
     handle /health {
         header Cache-Control "no-store"
         respond "ok" 200
+    }
+
+    # >>> RELAIS JSON-RPC SOUS LE DOMAINE PRINCIPAL <<<
+    # Le 15 octobre 2026, explorer.coinbosa.com a disparu de la zone DNS : le
+    # relais public est devenu injoignable alors que le nœud repondait toujours.
+    # On publie donc le MEME relais sous le nom qui resout, aux MEMES conditions
+    # qu'a l'explorateur — POST seul, corps borne, Host pose pour geth, plafond
+    # de travail simultane. Un point d'acces qui ne depend d'aucun sous-domaine.
+    @rpc_post {
+        path /rpc
+        method POST
+    }
+    handle @rpc_post {
+        # geth sert son API JSON-RPC a la RACINE (/), pas sur /rpc : sans cette
+        # reecriture il repond 404 et le relais semble branche sans rien rendre.
+        rewrite * /
+        request_body {
+            max_size 512KB
+        }
+        reverse_proxy 127.0.0.1:8547 {
+            transport http {
+                # Memes bornes que le relais de l'explorateur : mesure sur 11 536
+                # requetes reelles, mediane 1,09 ms mais p99,9 a 2,13 s. Borner la
+                # SIMULTANEITE, pas le nombre, protege les 4 cœurs que le
+                # validateur partage avec le RPC.
+                max_conns_per_host 24
+                dial_timeout 2s
+                response_header_timeout 15s
+            }
+            # geth verifie l'en-tete Host (--http.vhosts) contre le « DNS
+            # rebinding » : c'est Caddy qui pose le Host attendu.
+            header_up Host {upstream_hostport}
+        }
+    }
+    @ws {
+        path /ws
+        header Connection *Upgrade*
+        header Upgrade    websocket
+    }
+    handle @ws {
+        rewrite * /
+        reverse_proxy 127.0.0.1:8548 {
+            header_up Host {upstream_hostport}
+        }
+    }
+    handle /ws* {
+        respond "method not allowed" 405
+    }
+    handle /rpc* {
+        respond "method not allowed" 405
     }
 
     handle_path /whitepaper* {
@@ -121,6 +214,7 @@ $SITE_DOMAIN {
         header @image      Cache-Control "public, max-age=2592000"
         header @page       Cache-Control "public, max-age=0, must-revalidate"
         header @volatil    Cache-Control "no-cache"
+        header @dico       Cache-Control "public, max-age=3600"
         file_server
     }
 
